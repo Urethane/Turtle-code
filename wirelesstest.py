@@ -7,11 +7,15 @@ import requests
 # The default IP address of the HiLetgo board in Access Point mode
 ESP_IP = "192.168.4.1"
 REQUEST_TIMEOUT = 2
+BOARD_HEIGHT = 480
+INVERT_Y = True  # The tilt servo is mounted upside down relative to the camera
 
 
 def move_servos(x, y, alarm=0):
     """Send board coordinates and alarm=0/1; return False on failure."""
     url = f"http://{ESP_IP}/aim"
+    if INVERT_Y:
+        y = BOARD_HEIGHT - 1 - y
     try:
         response = requests.get(
             url,

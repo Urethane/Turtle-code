@@ -52,7 +52,7 @@ class CameraFaceTests(unittest.TestCase):
     def test_prints_face_center_instead_of_phone_center_and_keeps_phone_alarm(self):
         output, alarm, coordinates = self.run_camera(
             [[(200, 100, 300, 200, 0.95)], [], []],
-            [0, 40, 40],
+            [0, 100, 100],
         )
 
         self.assertEqual(output, "250, 150\n")

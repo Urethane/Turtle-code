@@ -48,7 +48,8 @@ class CameraWirelessTests(unittest.TestCase):
         model = MagicMock()
         model.names = {67: "cell phone"}
         model.track.side_effect = [
-            [SimpleNamespace(boxes=[phone_box(x)])] for x in positions
+            [SimpleNamespace(boxes=[] if x is None else [phone_box(x)])]
+            for x in positions
         ]
         faces = MagicMock()
         faces.detect.side_effect = face_results or [[] for _ in positions]
@@ -83,9 +84,38 @@ class CameraWirelessTests(unittest.TestCase):
         self.assertEqual(signals, [])
         return centers, alarm, alarm_process
 
+    def test_movement_is_detected_across_brief_tracking_dropouts(self):
+        for positions, times in (
+            ([0, None, 100, 100], [0, 0.125, 0.25, 0.75]),
+            ([0, None, None, 100, 100], [0, 0.1, 0.2, 0.3, 0.4]),
+        ):
+            with self.subTest(positions=positions):
+                _, alarm, _ = self.run_camera(positions, times)
+                alarm.assert_called_once()
+
+    def test_long_tracking_dropout_starts_a_fresh_movement_baseline(self):
+        _, alarm, _ = self.run_camera(
+            [0, None, 100, 100], [0, 0.125, 0.25, 0.875],
+        )
+        alarm.assert_not_called()
+
+    def test_brief_tracking_stutter_does_not_restart_expired_alarm(self):
+        _, alarm, _ = self.run_camera(
+            [0, 100, 200, None, 300, 400, 500],
+            [0, 0.1, 0.2, 5.15, 5.25, 5.35, 5.45],
+        )
+        alarm.assert_called_once()
+
+    def test_movement_can_trigger_again_after_a_real_pause(self):
+        _, alarm, _ = self.run_camera(
+            [0, 100, 100, 100, 100, 100, 200, 200],
+            [0, 0.1, 0.2, 0.3, 0.4, 5.25, 5.4, 5.5],
+        )
+        self.assertEqual(alarm.call_count, 2)
+
     def test_coordinates_continue_after_phone_alarm_expires(self):
         bits = []
-        centers, alarm, process = self.run_camera([0, 40, 40, 40], [0, 1, 2, 7], alarm_states=bits)
+        centers, alarm, process = self.run_camera([0, 100, 100, 100], [0, 1, 2, 7], alarm_states=bits)
         self.assertEqual(centers, [(320, 240)] * 4)
         self.assertEqual(bits, [0, 0, 1, 0])
         alarm.assert_called_once()
@@ -93,20 +123,51 @@ class CameraWirelessTests(unittest.TestCase):
 
     def test_closing_camera_stops_phone_alarm_without_led_commands(self):
         bits = []
-        centers, alarm, process = self.run_camera([0, 40, 40], [0, 1, 2], alarm_states=bits)
+        centers, alarm, process = self.run_camera([0, 100, 100], [0, 1, 2], alarm_states=bits)
         self.assertEqual(centers, [(320, 240)] * 4)
         self.assertEqual(bits, [0, 0, 1, 0])
         alarm.assert_called_once()
         process.terminate.assert_called_once()
 
-    def test_alarm_bit_stays_one_until_the_five_second_window_expires(self):
+    def test_alarm_bit_stays_one_for_five_seconds_while_the_phone_keeps_moving(self):
         bits = []
         self.run_camera(
-            [0, 40, 40, 40, 40, 40, 40],
+            [0, 100, 200, 300, 400, 500, 600],
             [0, 1, 2, 3, 4, 6.9, 7],
             alarm_states=bits,
         )
         self.assertEqual(bits, [0, 0, 1, 1, 1, 1, 0])
+
+    def test_alarm_stops_after_the_phone_is_stationary_for_two_seconds(self):
+        bits = []
+        _, alarm, process = self.run_camera(
+            [0, 100, 100, 100, 100, 100, 100],
+            [0, 1, 1.2, 1.4, 1.6, 3.5, 3.7],
+            alarm_states=bits,
+        )
+        self.assertEqual(bits, [0, 0, 1, 1, 1, 1, 0])
+        alarm.assert_called_once()
+        process.terminate.assert_called_once()
+
+    def test_smoothing_ignores_single_frame_box_jitter(self):
+        _, alarm, _ = self.run_camera(
+            [0, 30, 0, 30, 0, 30], [0, 0.1, 0.2, 0.3, 0.4, 0.5],
+        )
+        alarm.assert_not_called()
+
+    def test_slow_steady_movement_still_triggers_the_alarm(self):
+        _, alarm, _ = self.run_camera(
+            [0, 15, 30, 45, 60, 75], [0, 0.1, 0.2, 0.3, 0.4, 0.5],
+        )
+        alarm.assert_called_once()
+
+    def test_phone_keeps_its_history_when_the_tracker_changes_its_id(self):
+        tracks = {}
+        camtest.update_phone_tracks(tracks, [(1, (0, 0, 20, 20), 0.9)], now=0)
+        camtest.update_phone_tracks(tracks, [], now=0.1)
+        moved = camtest.update_phone_tracks(tracks, [(2, (100, 0, 120, 20), 0.9)], now=0.2)
+        self.assertTrue(moved)
+        self.assertEqual(list(tracks), [2])
 
     def test_streams_last_face_center_even_when_face_is_lost(self):
         centers, _, _ = self.run_camera(

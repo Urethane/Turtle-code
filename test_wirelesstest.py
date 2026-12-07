@@ -51,7 +51,7 @@ class WirelessCoordinateTests(unittest.TestCase):
         self.assertEqual(adapter.received[0].method, "GET")
         self.assertEqual(
             adapter.received[0].url,
-            "http://192.168.4.1/aim?x=320&y=240&alarm=0",
+            "http://192.168.4.1/aim?x=320&y=239&alarm=0",
         )
         self.assertEqual(adapter.timeouts, [2])
         self.assertEqual(output.getvalue(), "OK\n")
@@ -62,7 +62,23 @@ class WirelessCoordinateTests(unittest.TestCase):
             self.assertTrue(self.send(adapter, alarm=True))
         self.assertEqual(
             adapter.received[0].url,
-            "http://192.168.4.1/aim?x=320&y=240&alarm=1",
+            "http://192.168.4.1/aim?x=320&y=239&alarm=1",
+        )
+
+    def test_top_of_the_image_is_sent_as_the_bottom_of_the_servo_range(self):
+        adapter = LocalAdapter()
+        with requests.Session() as session, redirect_stdout(io.StringIO()):
+            session.trust_env = False
+            session.mount("http://", adapter)
+            with patch.object(wirelesstest.requests, "get", session.get):
+                wirelesstest.move_servos(10, 0)
+                wirelesstest.move_servos(10, 479)
+        self.assertEqual(
+            [request.url for request in adapter.received],
+            [
+                "http://192.168.4.1/aim?x=10&y=479&alarm=0",
+                "http://192.168.4.1/aim?x=10&y=0&alarm=0",
+            ],
         )
 
     def test_http_error_is_not_reported_as_success(self):

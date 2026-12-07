@@ -2,6 +2,7 @@
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 import math
 import os
 from pathlib import Path
@@ -20,11 +21,14 @@ from wirelesstest import move_servos
 CAMERA_INDEX = 0
 MODEL_FILE = "yolo26n.pt"
 MIN_CONFIDENCE = 0.10
-MOVEMENT_THRESHOLD = 25  # Pixels moved between camera frames
+MOVEMENT_THRESHOLD = 25  # Pixels the smoothed phone center travels from where it rested
 MOVEMENT_SIGN_DURATION = 5  # Seconds the sign stays visible
+STATIONARY_STOP_DELAY = 2  # Seconds without movement that end the alarm early
+TRACKING_GRACE_PERIOD = 0.5  # Seconds to tolerate a detection or movement stutter
+BOX_SMOOTHING = 0.5  # Weight of each new phone box; lower is steadier but lags more
 COORDINATE_SEND_INTERVAL = 0.1  # Send the latest center up to 10 times per second
-AIM_WIDTH = 640
-AIM_HEIGHT = 480
+AIM_WIDTH = 1000
+AIM_HEIGHT = 1000
 ALARM_FILE = Path(__file__).resolve().parent / "SFX" / "alarm.mp3"
 
 
@@ -34,6 +38,52 @@ def to_aim_coordinates(center, frame_shape):
     x = center[0] * AIM_WIDTH // width
     y = center[1] * AIM_HEIGHT // height
     return max(0, min(AIM_WIDTH - 1, x)), max(0, min(AIM_HEIGHT - 1, y))
+
+
+def box_center(box):
+    return (box[0] + box[2]) / 2, (box[1] + box[3]) / 2
+
+
+@dataclass
+class PhoneTrack:
+    box: tuple  # Smoothed (x1, y1, x2, y2)
+    confidence: float
+    rest_center: tuple
+    missing_since: float | None = None
+
+
+def update_phone_tracks(tracks, detections, now):
+    """Fold (track_id, box, confidence) detections into tracks; return True on movement."""
+    for track_id, track in list(tracks.items()):
+        if track.missing_since is not None and now - track.missing_since > TRACKING_GRACE_PERIOD:
+            del tracks[track_id]
+
+    detected_ids = {track_id for track_id, _box, _confidence in detections}
+    moved = False
+    for track_id, box, confidence in detections:
+        track = tracks.get(track_id)
+        if track is None:
+            # The tracker often hands a phone a new ID after a dropout; keep its history.
+            orphans = [i for i in tracks if i not in detected_ids]
+            if orphans:
+                nearest = min(orphans, key=lambda i: math.dist(box_center(tracks[i].box), box_center(box)))
+                track = tracks.pop(nearest)
+            else:
+                track = PhoneTrack(box, confidence, box_center(box))
+            tracks[track_id] = track
+
+        track.box = tuple(old + BOX_SMOOTHING * (new - old) for old, new in zip(track.box, box))
+        track.confidence = confidence
+        track.missing_since = None
+        center = box_center(track.box)
+        if math.dist(center, track.rest_center) > MOVEMENT_THRESHOLD:
+            track.rest_center = center
+            moved = True
+
+    for track_id, track in tracks.items():
+        if track_id not in detected_ids and track.missing_since is None:
+            track.missing_since = now
+    return moved
 
 
 def stop_alarm(process):
@@ -65,9 +115,10 @@ def main(camera_index=CAMERA_INDEX):
     if not camera.isOpened():
         raise RuntimeError(f"Could not open camera index {camera_index}")
 
-    track_history = {}
+    phone_tracks = {}
     movement_sign_until = 0.0
     movement_was_detected = False
+    last_movement_at = None
     alarm_process = None
     coordinate_executor = ThreadPoolExecutor(max_workers=1)
     tracking_executor = ThreadPoolExecutor(max_workers=1)
@@ -96,33 +147,32 @@ def main(camera_index=CAMERA_INDEX):
             if pending_tracking is not None and pending_tracking.done():
                 result = pending_tracking.result()[0]
                 pending_tracking = None
-                latest_boxes = []
-                visible_ids = set()
-                movement_detected = False
+                untracked_boxes = []
+                detections = []
                 for box in result.boxes:
-                    x1, y1, x2, y2 = map(int, box.xyxy[0].tolist())
+                    coordinates = tuple(float(value) for value in box.xyxy[0].tolist())
                     confidence = float(box.conf[0])
-                    latest_boxes.append((x1, y1, x2, y2, confidence))
-                    center = ((x1 + x2) // 2, (y1 + y2) // 2)
-
-                    track_id = int(box.id.item()) if box.id is not None else None
-                    if track_id is not None:
-                        visible_ids.add(track_id)
-                        previous = track_history.get(track_id)
-                        if previous is not None:
-                            distance = math.dist(center, previous)
-                            if distance > MOVEMENT_THRESHOLD:
-                                movement_detected = True
-                        track_history[track_id] = center
-
-                track_history = {i: center for i, center in track_history.items()
-                                 if i in visible_ids}
+                    if box.id is None:
+                        untracked_boxes.append((*coordinates, confidence))
+                    else:
+                        detections.append((int(box.id.item()), coordinates, confidence))
+                movement_detected = update_phone_tracks(phone_tracks, detections, now)
+                latest_boxes = untracked_boxes + [
+                    (*track.box, track.confidence) for track in phone_tracks.values()
+                ]
 
                 if movement_detected and not movement_was_detected and now >= movement_sign_until:
                     stop_alarm(alarm_process)
                     alarm_process = subprocess.Popen(["afplay", str(ALARM_FILE)])
                     movement_sign_until = now + MOVEMENT_SIGN_DURATION
-                movement_was_detected = movement_detected
+                if movement_detected:
+                    last_movement_at = now
+                    movement_was_detected = True
+                elif last_movement_at is None or now - last_movement_at > TRACKING_GRACE_PERIOD:
+                    movement_was_detected = False
+
+            if now < movement_sign_until and now - last_movement_at > STATIONARY_STOP_DELAY:
+                movement_sign_until = now
 
             if pending_faces is not None and pending_faces.done():
                 latest_faces = pending_faces.result()
@@ -160,7 +210,8 @@ def main(camera_index=CAMERA_INDEX):
             if pending_faces is None:
                 pending_faces = face_executor.submit(face_tracker.detect, frame.copy())
 
-            for x1, y1, x2, y2, confidence in latest_boxes:
+            for *coordinates, confidence in latest_boxes:
+                x1, y1, x2, y2 = map(round, coordinates)
                 cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 255, 0), 2)
                 cv2.putText(
                     frame,
